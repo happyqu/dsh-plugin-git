@@ -16,6 +16,7 @@
     "dist/client.js",
     "cordis.patch.yml",
     "README.md",
+    "README.en.md",
     "docs",
     "!docs/internal"
   ],
