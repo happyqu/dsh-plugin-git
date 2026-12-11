@@ -431,6 +431,34 @@ check('the commit options are offered from the split button menu',
 // shrink, and the density tiers must be keyed on the BAND — the Host's
 // title row is an inline-size container — not on the viewport, because a
 // wide window with a right dock open leaves a narrow column.
+
+// The tag row used to REUSE the branch row's grid (`16px minmax(0,1fr) max-content`).
+// A tag row has three leading cells (caret, tag glyph, name), so the name was placed
+// in the ICON column — under the glyph and clipped to a single character ("v…"). The
+// branch row's own hover rule was more specific than the tag row's override, so the
+// fixed template won every time. A tag row is now its own flex line: guard that it stays
+// one, that the name is the cell that grows, and that nothing puts tags back on that grid.
+{
+  const layout = String(loaded.appendedStyles[0]?.textContent ?? '')
+  console.log('\n--- tag rows lay out as one flex line ---')
+  check('a tag row is a flex line, not the branch grid',
+    /\.dshgit-tag-item\{[^}]*display:flex/.test(layout) &&
+      /\.dshgit-tag-item\{[^}]*flex-wrap:wrap/.test(layout),
+    /\.dshgit-tag-item\{[^}]*\}/.exec(layout)?.[0] ?? 'rule missing')
+  check('the tag name gets the remaining width and ellipsizes',
+    /\.dshgit-tag-name\{[^}]*flex:1 1 auto/.test(layout) && /\.dshgit-tag-name\{[^}]*text-overflow:ellipsis/.test(layout),
+    /\.dshgit-tag-name\{[^}]*\}/.exec(layout)?.[0] ?? 'rule missing')
+  check('the tag toggle lays its caret, glyph and name in a row',
+    /\.dshgit-tag-toggle\{[^}]*display:flex/.test(layout) && /\.dshgit-tag-toggle\{[^}]*min-width:0/.test(layout),
+    /\.dshgit-tag-toggle\{[^}]*\}/.exec(layout)?.[0] ?? 'rule missing')
+  check('the details panel takes its own full-width line',
+    /\.dshgit-tag-details\{[^}]*flex:0 0 100%/.test(layout),
+    /\.dshgit-tag-details\{[^}]*\}/.exec(layout)?.[0] ?? 'rule missing')
+  // The regression itself: reusing the branch row class reintroduces the grid.
+  check('no rule puts a tag row back on the branch grid',
+    !/dshgit-branch-tag-item/.test(layout) && !/dshgit-branch-tag-select/.test(layout))
+}
+
 {
   const css = String(loaded.appendedStyles[0]?.textContent ?? '')
   console.log('\n--- the header chips fit the band they are given ---')
@@ -1898,6 +1926,94 @@ console.log('\n--- graph tab ---')
       !walk(tree).some((node) => node.props?.className === 'dshgit-modal'))
 }
 
+console.log('\n--- tag rows behave like refs, not labels ---')
+{
+  const tagged = healthyHandlers({
+    refs: () => ({ ...REFS, tags: [
+      { name: 'v1.0.0', ref: 'refs/tags/v1.0.0', sha: 'c'.repeat(40), commitSha: 'c'.repeat(40), subject: 'release one', author: '张三', creatorDate: 1790000000 },
+      { name: 'nightly', ref: 'refs/tags/nightly', sha: 'e'.repeat(40), commitSha: 'e'.repeat(40), subject: 'nightly build', author: null, creatorDate: null },
+    ] }),
+  })
+  const rootProps = { connection: mounted.rpc, t }
+  let tree = await selectModule(await renderApp(tagged), 'graph')
+  const tagFolder = () => walk(tree).find((node) => node.props?.['data-branch-group'] === 'tags')
+  // The folder starts closed in this fixture-free state; open it the way a user does.
+  const tagToggle = () => findAll(tree, 'button').find((node) => node.props['data-tag-toggle'])
+  const rowFor = (ref) => walk(tree).find((node) => node.props?.['data-tag-ref'] === ref)
+  // Opening the folder is a disclosure on the summary, not a click on a row.
+  const folderSummary = () => findAll(tagFolder() ?? {}, 'summary')[0]
+  if (folderSummary()) { folderSummary().props.onClick?.({}); tagFolder()?.props.onToggle?.({ currentTarget: { open: true } }) }
+  tree = await flush(GitApp, rootProps)
+
+  const folderNode = walk(tree).find((node) => node.props?.['data-branch-group'] === 'tags')
+  if (folderNode && folderNode.props.open !== true) {
+    folderNode.props.onToggle({ currentTarget: { open: true } })
+    tree = await flush(GitApp, rootProps)
+  }
+  const rows = () => walk(tree).filter((node) => node.props?.['data-tag-ref'])
+  check('each tag is an interactive row, not a printed label', rows().length === 2,
+    JSON.stringify(walk(tree).filter((n) => n.props?.['data-tag-ref']).map((n) => n.props['data-tag-ref'])))
+
+  // Clicking the name reveals what the tag points at; it does not jump anywhere.
+  const toggle = () => findAll(rowFor('refs/tags/v1.0.0') ?? {}, 'button').find((node) => node.props['data-tag-toggle'])
+  check('a tag row starts collapsed', toggle().props['aria-expanded'] === false &&
+    walk(rowFor('refs/tags/v1.0.0')).every((node) => node.props?.['data-tag-details'] === undefined))
+  toggle().props.onClick()
+  tree = await flush(GitApp, rootProps)
+  const details = walk(tree).find((node) => node.props?.['data-tag-details'] === 'refs/tags/v1.0.0')
+  check('expanding a tag shows its commit and subject', details !== undefined && hasText(details, 'release one') &&
+    hasText(details, 'ccc'), details === undefined ? 'no details panel' : textOf(details))
+  check('the expanded row reports its state to assistive technology',
+    findAll(rowFor('refs/tags/v1.0.0'), 'button').find((node) => node.props['data-tag-toggle'])?.props['aria-expanded'] === true)
+
+  // Hover actions are the SAFE pair: reveal on a branch, create a branch, check out.
+  // Delete and copy sha live in the context menu — a delete button one tap away
+  // in a scrolling list is how tags get lost by accident.
+  const hoverActions = () => findAll(rowFor('refs/tags/v1.0.0'), 'button').map((node) => node.props['data-tag-action']).filter(Boolean)
+  check('a tag row offers only the safe actions inline',
+    hoverActions().join(',') === 'checkout,createBranch', JSON.stringify(hoverActions()))
+  check('the row carries no delete or copy-sha button',
+    !hoverActions().includes('delete') && !hoverActions().includes('copy'), JSON.stringify(hoverActions()))
+
+  // Delete is destructive, so it asks first and sends a deleteTag write. It is
+  // reached from the context menu, which is also where rename / push / move are.
+  const openTagMenu = async (ref) => {
+    rowFor(ref).props.onContextMenu({ preventDefault() {}, stopPropagation() {},
+      currentTarget: { getBoundingClientRect: () => ({ left: 10, bottom: 20 }) } })
+    tree = await flush(GitApp, rootProps)
+    return walk(tree).find((node) => node.props?.className === 'dshgit-contextmenu')
+  }
+  const writesBefore = mounted.rpc.calls.filter((call) => call.method === 'write.deleteTag').length
+  findAll(await openTagMenu('refs/tags/v1.0.0'), 'button').find((node) => textOf(node).includes(t('action.deleteTag'))).props.onClick()
+  tree = await flush(GitApp, rootProps)
+  const confirmBar = walk(tree).find((node) => String(node.props?.className ?? '').includes('dshgit-confirmbar'))
+  check('deleting a tag asks for confirmation before writing', confirmBar !== undefined &&
+    mounted.rpc.calls.filter((call) => call.method === 'write.deleteTag').length === writesBefore)
+  findAll(confirmBar ?? {}, 'button').filter((node) => textOf(node).includes(t('action.deleteTag'))).pop().props.onClick()
+  tree = await flush(GitApp, rootProps)
+  const deletion = mounted.rpc.calls.filter((call) => call.method === 'write.deleteTag').pop()
+  check('confirming a tag deletion names the tag and stays local',
+    deletion?.payload?.name === 'v1.0.0' && !deletion?.payload?.remote, JSON.stringify(deletion?.payload))
+
+  // The context menu is where the operations that need a value live.
+  rowFor('refs/tags/nightly').props.onContextMenu({ preventDefault() {}, stopPropagation() {},
+    currentTarget: { getBoundingClientRect: () => ({ left: 10, bottom: 20 }) } })
+  tree = await flush(GitApp, rootProps)
+  const menu = walk(tree).find((node) => node.props?.className === 'dshgit-contextmenu')
+  const labels = findAll(menu ?? {}, 'button').map((node) => textOf(node))
+  check('the tag menu offers history, rename, push, move and delete',
+    [t('wb.history'), t('wb.tagRename'), t('wb.tagPush'), t('wb.tagMoveTo', { sha: 'nightly' }), t('action.deleteTag')]
+      .every((label) => labels.some((text) => text.includes(label))), JSON.stringify(labels))
+  check('the tag menu no longer opens the reflog dialog',
+    findAll(menu ?? {}, 'button').every((node) => textOf(node).indexOf(t('wb.reflog')) === -1))
+  // Renaming goes through a prompt, not a direct write: the name is a value.
+  findAll(menu ?? {}, 'button').find((node) => textOf(node).includes(t('wb.tagRename'))).props.onClick()
+  tree = await flush(GitApp, rootProps)
+  const renameInput = findAll(tree, 'input').find((node) => node.props.value === 'nightly')
+  check('renaming a tag starts from the current name', renameInput !== undefined)
+  tree = await renderApp()
+}
+
 console.log('\n--- compare tab ---')
 {
   const rootProps = { connection: mounted.rpc, t }
@@ -2138,6 +2254,8 @@ console.log('\n--- grouped workbench branch lists ---')
   const rootProps = { connection: mounted.rpc, t: mounted.t }
   const group = (key) => walk(sidebarTree).find((node) => node.props?.['data-branch-group'] === key)
   const branchRows = (key) => findAll(group(key), 'button').filter((node) => node.props['data-branch-ref'])
+  // A tag ROW is a container with interactive children (a disclosure button, hover actions and a menu), so counting its buttons overcounts; the row's own data-tag-ref is the unit.
+  const tagRows = () => walk(group('tags') ?? {}).filter((node) => node.props?.['data-tag-ref'])
   check('hundreds of locals start inside a collapsed prefix folder while current stays visible',
     branchRows('locals').length === 1 && group('local::feature').props.open === false &&
     branchRows('locals')[0]?.props['data-branch-ref'] === 'refs/heads/main')
@@ -2151,7 +2269,7 @@ console.log('\n--- grouped workbench branch lists ---')
   sidebarTree = await flush(GitApp, rootProps)
   check('opening folders reveals their complete lists without pagination', branchRows('locals').length === 251 &&
     branchRows('remote:origin').length === 250 && branchRows('remote:upstream').length === 0 &&
-    findAll(group('tags'), 'button').length === 25)
+    tagRows().length === 25)
   group('local::feature').props.onToggle({ currentTarget: { open: false } })
   group('tags').props.onToggle({ currentTarget: { open: false } })
   sidebarTree = await flush(GitApp, rootProps)
@@ -2166,7 +2284,7 @@ console.log('\n--- grouped workbench branch lists ---')
   check('clearing search restores manually folded groups', group('local::feature').props.open === false && group('tags').props.open === false)
   search().props.onChange({ currentTarget: { value: 'v0.2.' } })
   sidebarTree = await flush(GitApp, rootProps)
-  check('tag search opens the group and covers all tags', group('tags').props.open === true && findAll(group('tags'), 'button').length === 25)
+  check('tag search opens the group and covers all tags', group('tags').props.open === true && tagRows().length === 25)
 }
 
 console.log('\n--- simplified workbench branch layout ---')

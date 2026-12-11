@@ -131,8 +131,108 @@ assert.equal(await readFile(join(nested, 'keep.txt'), 'utf8'), 'nested work\n')
 assert.equal(await readFile(join(linked, 'keep.txt'), 'utf8'), 'linked work\n')
 console.log('PASS nested repositories and linked worktrees survive mixed discards; local and shared ignore preserve content')
 
+/**
+ * The commit a tag really points at.
+ *
+ * A lightweight tag's `objectname` IS the commit; an annotated one is a tag
+ * object whose `*objectname` is the peeled commit. Formatting both into one row
+ * avoids a second git call, and the fields are TAB-separated because the second
+ * is empty for lightweight tags.
+ *
+ * @param name - the tag name.
+ * @param cwd - the directory to run in.
+ * @returns the commit sha.
+ */
+const tagCommit = async (name, cwd = root) => {
+  const [object, peeled] = (await run(['for-each-ref', '--format=%(objectname)%09%(*objectname)', `refs/tags/${name}`], cwd)).split('\t')
+  return (peeled || object).trim()
+}
+
+/**
+ * Did a write RPC FAIL?
+ *
+ * The RPC layer turns a handler's `{ ok: false, message }` into an `error`
+ * rather than into a value, so a refused write has NO `value` at all. Testing
+ * `value.ok === false` therefore reads as "undefined !== false" and silently
+ * passes for every refusal — the exact kind of assertion that looks like a
+ * check and proves nothing.
+ *
+ * @param result - the `rpc.call` result.
+ * @returns true when the write did not happen.
+ */
+const writeFailed = result => result.error !== undefined || result.value?.ok !== true
+
 // ---------------------------------------------------------------------------
-// Risk classification, asserted at the boundary that enforces it.
+// Tags are refs a user manages, not just labels to look at.
+//
+// The panel used to render tags as dead rows. These checks pin the writes that
+// make them useful — and, more importantly, the ARGUMENT ORDER they depend on:
+// `git tag` stops parsing flags after the NAME positional, so `-m <msg> <name>
+// <commit>` created the tag on the WORKING HEAD while reporting success. The
+// tag therefore pointed somewhere the user never chose, and only a check that
+// reads git's own storage can see it.
+// ---------------------------------------------------------------------------
+{
+  const tip = await run(['rev-parse', 'HEAD'])
+  // A tag on an OLDER commit than HEAD is the case the bug hid: a tag created
+  // "at HEAD by accident" and one created on purpose are indistinguishable
+  // when HEAD is the target.
+  await run(['reset', '--hard', 'HEAD~1'])
+  const baseCommit = await run(['rev-parse', 'HEAD'])
+  await run(['reset', '--hard', tip])
+  assert.notEqual(baseCommit, tip)
+
+  const createLight = await rpc.call('write.createTag', { root, name: 'check-light', ref: baseCommit, message: '' })
+  assert.equal(createLight.value?.ok, true, createLight.error?.message || createLight.value?.message)
+  assert.equal(await tagCommit('check-light'), baseCommit, 'a lightweight tag must land on the requested commit, not on HEAD')
+
+  const createAnnotated = await rpc.call('write.createTag', { root, name: 'check-ann', ref: baseCommit, message: 'notes' })
+  assert.equal(createAnnotated.value?.ok, true, createAnnotated.error?.message || createAnnotated.value?.message)
+  assert.equal(await tagCommit('check-ann'), baseCommit, 'an annotated tag must land on the requested commit, not on HEAD')
+
+  // Moving a tag replaces its target while keeping the name.
+  const moved = await rpc.call('write.moveTag', { root, name: 'check-light', ref: tip })
+  assert.equal(moved.value?.ok, true, moved.error?.message || moved.value?.message)
+  assert.equal(await tagCommit('check-light'), tip)
+
+  // Renaming carries the commit across and removes the old name.
+  const renamed = await rpc.call('write.renameTag', { root, from: 'check-ann', to: 'release/check' })
+  assert.equal(renamed.value?.ok, true, renamed.error?.message || renamed.value?.message)
+  assert.equal(await tagCommit('release/check'), baseCommit, 'a renamed tag must keep pointing at the old commit')
+  // `run` asserts on exit 0, so the "old name is gone" probe goes through git directly.
+  const oldName = await git({ gitPath, cwd: root, args: ['rev-parse', '--verify', 'refs/tags/check-ann'], timeoutMs: 30_000 })
+  assert.notEqual(oldName.code, 0, 'the old tag name must no longer exist after a rename')
+  // A rename of a MISSING tag is refused instead of creating a stray one.
+  const stray = await rpc.call('write.renameTag', { root, from: 'not-there', to: 'stray' })
+  assert.equal(writeFailed(stray), true, 'renaming a missing tag must fail')
+  assert.equal((await git({ gitPath, cwd: root, args: ['rev-parse', '--verify', 'refs/tags/stray'], timeoutMs: 30_000 })).code !== 0, true, 'no tag may be created for a missing source')
+
+  // Renaming onto an existing name is refused unless the caller asks to force it.
+  const clash = await rpc.call('write.renameTag', { root, from: 'release/check', to: 'check-light' })
+  assert.equal(writeFailed(clash), true, 'rename onto an existing tag must not silently replace it')
+  assert.equal(await tagCommit('check-light'), tip)
+  const forced = await rpc.call('write.renameTag', { root, from: 'release/check', to: 'check-light', force: true })
+  assert.equal(forced.value?.ok, true, forced.error?.message || forced.value?.message)
+  assert.equal(await tagCommit('check-light'), baseCommit)
+
+  // Tag names are validated the way git validates refs.
+  for (const bad of ['bad..name', 'a/b~c', '-leading', 'has space']) {
+    const refused = await rpc.call('write.renameTag', { root, from: 'check-light', to: bad })
+    assert.equal(writeFailed(refused), true, 'invalid tag name was accepted: ' + JSON.stringify(bad))
+    assert.equal(await tagCommit('check-light'), baseCommit, 'a refused rename must leave the tag alone')
+  }
+
+  // Pushing one tag is its own method, so the branch refspec guard is untouched.
+  const pushed = await rpc.call('write.pushTag', { root, name: 'check-light', remote: 'origin' })
+  assert.equal(pushed.value?.ok, true, pushed.error?.message || pushed.value?.message)
+  assert.equal(await tagCommit('check-light', remote), baseCommit, 'the pushed tag must reach the remote')
+  const missing = await rpc.call('write.pushTag', { root, name: 'no-such-tag', remote: 'origin' })
+  assert.equal(writeFailed(missing), true, 'pushing a missing tag must fail')
+
+  console.log('PASS tags can be created on a chosen commit, moved, renamed, pushed and refused by name validation')
+}
+
+
 //
 // The RPC layer demands a confirmation token for anything that is not `safe`, and
 // the class it reports is what the UI's dialog is built from. Two classifications
