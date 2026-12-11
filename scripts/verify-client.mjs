@@ -1882,6 +1882,20 @@ console.log('\n--- graph tab ---')
   check('graph sidebar lists the refs',
     walk(tree).some((node) => String(node.props?.className ?? '').includes('dshgit-sidebar')) &&
     walk(tree).some((node) => node.props?.['data-branch-ref'] === 'refs/remotes/origin/main'))
+  // The branch sidebar's toolbar is create / refresh / locate only. It once carried a
+  // fourth clock icon that opened git's raw HEAD reflog in a dialog, which buried the
+  // branch list under "删除分支 · <time>" rows. Recovery points have their own screen
+  // (`undo.title`, opened from the graph's detail pane and the history sidebar), so
+  // this toolbar must not grow that entry back.
+  const branchTools = walk(tree).find((node) => String(node.props?.className ?? '').includes('dshgit-branch-toolbar'))
+  check('the branch toolbar offers create, refresh and locate',
+    branchTools !== undefined &&
+      findAll(branchTools, 'button').map((node) => node.props['aria-label']).join(',') ===
+        [t('wb.createBranch'), t('wb.refreshBranches'), t('wb.locate')].join(','),
+    JSON.stringify(findAll(branchTools ?? {}, 'button').map((node) => node.props['aria-label'])))
+  check('the branch toolbar no longer opens the reflog dialog',
+    findAll(branchTools ?? {}, 'button').every((node) => node.props['aria-label'] !== t('wb.reflog')) &&
+      !walk(tree).some((node) => node.props?.className === 'dshgit-modal'))
 }
 
 console.log('\n--- compare tab ---')
