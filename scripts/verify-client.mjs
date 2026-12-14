@@ -190,7 +190,10 @@ const CONFIG = {
   workspaceAddDialog: true, aiEnabled: true, aiProvider: '', aiModel: '', aiExcludePatterns: '', locale: '',
 }
 
+// Mock Host responses only. Keep the detected version distinct from the
+// repository session to catch accidental reuse of a stale version.
 const DIAGNOSTICS = {
+  gitVersion: 'git version 2.38.1.windows.1',
   gitPath: 'd:/Program Files/Git/cmd/git.exe',
   node: 'v24.21.0',
   platform: 'win32',
@@ -2045,6 +2048,9 @@ console.log('\n--- settings tab ---')
   check('settings requested diagnostics', mounted.rpc.calls.some((call) => call.method === 'diagnostics'))
   check('settings shows the git executable path',
     hasText(tree, 'd:/Program Files/Git/cmd/git.exe'), textOf(tree).slice(0, 300))
+  check('settings uses the executable version, ignoring stale sessions',
+    hasText(tree, t('settings.version', { version: DIAGNOSTICS.gitVersion })) &&
+    !hasText(tree, DIAGNOSTICS.sessions[0].version))
   check('settings renders the rename threshold field',
     findWhere(tree, (props) => props.value === 50 && props.className === 'dshgit-input').length === 1)
   check('settings renders a checkbox for its boolean option',
@@ -2890,6 +2896,29 @@ console.log('\n--- AI generation stays compact and cancellable ---')
  * ------------------------------------------------------------------ */
 
 console.log('\n--- standalone settings section ---')
+const detectedHosts = [
+  { ...DIAGNOSTICS, sessions: [] },
+  { platform: 'darwin', gitPath: '/usr/bin/git', gitVersion: 'git version 2.39.5 (Apple Git-154)', sessions: [] },
+  { platform: 'linux', gitPath: '/usr/local/bin/git', gitVersion: 'git version 2.43.0', sessions: [] },
+]
+for (const [state, diagnostics, host = DIAGNOSTICS] of [
+  ['gitChecking', () => new Promise(() => {})],
+  ['gitMissing', () => ({ ...DIAGNOSTICS, gitPath: null })],
+  ['gitFailed', () => { throw new Error('probe failed') }],
+  ...detectedHosts.map(host => ['gitFound', () => host, host]),
+]) {
+  const context = createClientContext({ connection: createRpcStub(healthyHandlers({ diagnostics })) })
+  loadClientModule(source).apply(context.ctx)
+  const section = context.registrations.find(entry => entry.declaration.name === 'settings.section')
+  mount(section.Component, { t })
+  const page = await flush(section.Component, { t })
+  check('standalone settings ' + state + ' on ' + host.platform,
+    hasText(page, t('settings.' + state, { path: host.gitPath })) &&
+    hasText(page, host.gitVersion) === (state === 'gitFound') &&
+    hasText(page, t('settings.gitMissing')) === (state === 'gitMissing') &&
+    !hasText(page, DIAGNOSTICS.sessions[0].version), textOf(page).slice(0, 180))
+  runCleanups()
+}
 {
   const sectionTree = mount(settingsSection[0].Component, {
     connection: createRpcStub(healthyHandlers()),

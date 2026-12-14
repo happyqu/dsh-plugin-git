@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { channel } from 'node:diagnostics_channel'
+import { execFileSync } from 'node:child_process'
+import { RepoRegistry } from '../lib/git/repo.js'
+import { createRpc } from '../lib/rpc.js'
 import { assertGitVersion } from '../lib/git/exec.js'
 import { watchOperation } from '../lib/client/core/operations.js'
 import { registerWorktreeWorkspace, worktreeWorkspace, publishWorktreeContext, worktreeAssociations } from '../lib/client/features/worktrees/workspace.js'
@@ -18,6 +22,29 @@ import {
   setRowAction,
   unexpectedDrops,
 } from '../lib/client/features/history/rebase-model.js'
+
+// Count actual Git launches, including any extra version read inside the RPC.
+{
+  const registry = new RepoRegistry()
+  const rpc = createRpc({ registry, config: { load: async () => {} } })
+  const children = []
+  const onChild = ({ process }) => children.push(process)
+  const events = channel('child_process')
+  events.subscribe(onChild)
+  try {
+    const { value } = await rpc.call('diagnostics', {})
+    assert.ok(value.gitPath)
+    assert.equal(children.filter(child => child.spawnargs?.includes('--version')).length, 1)
+    assert.equal(value.gitVersion, execFileSync(value.gitPath, ['--version'], { encoding: 'utf8' }).trim())
+    assert.deepEqual(value.sessions, [])
+  } finally {
+    events.unsubscribe(onChild)
+  }
+  const missing = new RepoRegistry({ gitPath: 'dsh-nonexistent-git-for-test' })
+  const unavailable = await createRpc({ registry: missing, config: { load: async () => {} } }).call('diagnostics', {})
+  assert.equal(unavailable.value.gitPath, null)
+  assert.equal(unavailable.value.gitVersion, null)
+}
 
 /** A stable 40-character sha for one letter, so verdict tables stay readable. */
 function sha(letter) {
