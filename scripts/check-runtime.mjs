@@ -46,6 +46,34 @@ import {
   assert.equal(unavailable.value.gitVersion, null)
 }
 
+// A folder probed before `git init` is remembered as "not a repository".
+// Initializing it must clear that negative cache, or the refresh that follows
+// keeps seeing the pre-init state and the button looks like it did nothing.
+{
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'dshgit-init-'))
+  try {
+    const registry = new RepoRegistry()
+    const rpc = createRpc({ registry, config: { load: async () => {}, get: () => ({ gitPath: '', defaultRepo: '' }) } })
+    const before = await rpc.call('repos', { path: dir })
+    assert.equal(before.value.repos.length, 0)
+    assert.equal(before.value.canInitialize, true, 'a fresh folder is offered initialization')
+    const init = await rpc.call('initRepository', { directory: dir })
+    assert.equal(init.ok, true)
+    assert.equal(init.value.alreadyInitialized, false)
+    const after = await rpc.call('repos', { path: dir })
+    assert.equal(after.value.repos.length, 1, 'the refresh after initialization must find the new repository')
+    assert.equal(after.value.canInitialize, false)
+    assert.equal((await rpc.call('status', { root: dir })).ok, true, 'repository reads must work after initialization')
+    assert.equal((await rpc.call('initRepository', { directory: dir })).value.alreadyInitialized, true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+console.log('PASS initialization clears the cached not-a-repository answer')
+
 /** A stable 40-character sha for one letter, so verdict tables stay readable. */
 function sha(letter) {
   return letter.repeat(40)
