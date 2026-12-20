@@ -74,6 +74,57 @@ import {
 }
 console.log('PASS initialization clears the cached not-a-repository answer')
 
+// External repository changes must not leave discovery permanently stale.
+{
+  const { mkdtemp, mkdir, rename, rm, realpath } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'dshgit-discovery-')))
+  const registry = new RepoRegistry()
+  const rpc = createRpc({ registry, config: { load: async () => {}, get: () => ({ gitPath: '', defaultRepo: '' }) } })
+  const now = Date.now
+  let offset = 0
+  Date.now = () => now() + offset
+  const init = dir => execFileSync('git', ['init', '-q', dir])
+  const rootOf = async dir => (await registry.open(dir)).session?.root
+  const normalize = dir => dir.replace(/\\/g, '/')
+  try {
+    const plain = join(base, 'plain')
+    await mkdir(plain)
+    assert.equal((await registry.open(plain)).reason, 'not-a-repository')
+    init(plain)
+    offset += 2100
+    assert.equal(await rootOf(plain), normalize(plain))
+    const manual = join(base, 'manual')
+    await mkdir(manual)
+    assert.equal((await rpc.call('repos', { path: manual })).value.repos.length, 0)
+    init(manual)
+    assert.equal((await rpc.call('repos', { path: manual, force: true })).value.repos.length, 1)
+    const child = join(plain, 'child')
+    await mkdir(child)
+    assert.equal(await rootOf(child), normalize(plain))
+    init(child)
+    offset += 31000
+    assert.equal(await rootOf(child), normalize(child))
+    const nested = join(plain, 'nested')
+    await mkdir(nested)
+    assert.equal(await rootOf(nested), normalize(plain))
+    init(nested)
+    assert.equal((await rpc.call('repos', { path: nested, force: true })).value.repos[0].root, normalize(nested))
+    const moved = join(base, 'moved')
+    await rename(manual, moved)
+    assert.equal((await registry.open(manual, { force: true })).session, null)
+    assert.equal(await rootOf(moved), normalize(moved))
+    const session = (await registry.open(moved)).session
+    for (let i = 0; i < 100; i++) assert.equal((await registry.open(moved)).session, session)
+  } finally {
+    Date.now = now
+    await rm(base, { recursive: true, force: true })
+  }
+}
+console.log('PASS external repository discovery expiry and forced refresh')
+
+
 /** A stable 40-character sha for one letter, so verdict tables stay readable. */
 function sha(letter) {
   return letter.repeat(40)
